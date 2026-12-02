@@ -9,8 +9,9 @@ module BiochemicalAlgorithmsGPUExt
 #  register their device via `_register_gpu_device!`.
 #
 #  Layout: scalar struct-of-arrays on the device (rx/ry/rz, Fx/Fy/Fz, pair
-#  arrays). Nonbonded forces use atomic scatter-add; the cheap, irregular bonded
-#  terms run on the host. The per-pair math is exactly the `_f_*_factor` /
+#  arrays). Nonbonded forces use atomic scatter-add (with the i side summed per
+#  workgroup first, see `_k_force_lj!`); the cheap, irregular bonded terms run
+#  on the host. The per-pair math is exactly the `_f_*_factor` /
 #  `_e_*_pair` helpers used by the CPU loops, so results match within Float32
 #  rounding.
 # ============================================================================
@@ -29,6 +30,10 @@ import BiochemicalAlgorithms:
 
 const _KA = KernelAbstractions
 
+# Workgroup size of all kernels. The force kernels size their local memory with
+# it, which has to be known at compile time, so they are always launched with it.
+const _WG = 256
+
 struct KAGPUBackend{Dev} <: EvalBackend
     device::Dev
     workgroupsize::Int
@@ -41,7 +46,7 @@ function _make_gpu_backend(::ForceField, ::Type{Acc}) where Acc
         "(Apple Silicon) or `using CUDA`"))
     (Acc === Float64 && !reg.f64) && throw(ArgumentError(
         "this GPU device does not support Float64; use accumulation=Float32"))
-    KAGPUBackend(reg.device, 256)
+    KAGPUBackend(reg.device, _WG)
 end
 
 # device-resident mirror + host staging buffers (allocation-free per eval)
@@ -114,49 +119,87 @@ end
     (dx - Lx * round(dx / Lx), dy - Ly * round(dy / Ly), dz - Lz * round(dz / Lz))
 end
 
+# The pairs are grouped by i, so most threads of a workgroup share their i atom.
+# Atomics on that one address would run one after another. Instead, each force
+# kernel stores i and its pair force in local memory, and the first thread of
+# each run of equal i adds up the run and does a single atomic per component.
+# The j side is scattered and keeps its per-pair atomics. A run that crosses a
+# workgroup boundary becomes two runs, so the result does not depend on the
+# grouping, only the summation order changes.
+#
+# Variables do not survive `@synchronize` on the CPU backend, so this reads i
+# back from local memory. Padding threads never write theirs, so `last` (the
+# local index of the last valid pair in this workgroup) bounds the scan.
+@inline function _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, last)
+    @inbounds begin
+        i = li[t]
+        t == 1 || li[t - 1] != i || return nothing
+        sx = lx[t]; sy = ly[t]; sz = lz[t]
+        k = t + 1
+        while k <= last && li[k] == i
+            sx += lx[k]; sy += ly[k]; sz += lz[k]
+            k += 1
+        end
+        Atomix.@atomic Fx[i] += sx; Atomix.@atomic Fy[i] += sy; Atomix.@atomic Fz[i] += sz
+    end
+    nothing
+end
+
 @kernel function _k_force_lj!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
         @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global)
+    n = @index(Global, Linear); t = @index(Local, Linear)
+    li = @localmem Int32 (_WG,)
+    lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
     if n <= N
         @inbounds begin
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_lj_factor(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
             fx = factor*dx; fy = factor*dy; fz = factor*dz
-            Atomix.@atomic Fx[i] += fx; Atomix.@atomic Fy[i] += fy; Atomix.@atomic Fz[i] += fz
             Atomix.@atomic Fx[j] -= fx; Atomix.@atomic Fy[j] -= fy; Atomix.@atomic Fz[j] -= fz
+            li[t] = i; lx[t] = fx; ly[t] = fy; lz[t] = fz
         end
     end
+    @synchronize
+    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
 end
 
 @kernel function _k_force_hb!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
         @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global)
+    n = @index(Global, Linear); t = @index(Local, Linear)
+    li = @localmem Int32 (_WG,)
+    lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
     if n <= N
         @inbounds begin
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_hb_factor(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
             fx = factor*dx; fy = factor*dy; fz = factor*dz
-            Atomix.@atomic Fx[i] += fx; Atomix.@atomic Fy[i] += fy; Atomix.@atomic Fz[i] += fz
             Atomix.@atomic Fx[j] -= fx; Atomix.@atomic Fy[j] -= fy; Atomix.@atomic Fz[j] -= fz
+            li[t] = i; lx[t] = fx; ly[t] = fy; lz[t] = fz
         end
     end
+    @synchronize
+    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
 end
 
 @kernel function _k_force_es!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
         @Const(I), @Const(J), @Const(Q), @Const(S), sw, ddd, pref, Lx, Ly, Lz, N)
-    n = @index(Global)
+    n = @index(Global, Linear); t = @index(Local, Linear)
+    li = @localmem Int32 (_WG,)
+    lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
     if n <= N
         @inbounds begin
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_es_factor(dx*dx + dy*dy + dz*dz, Q[n], S[n], sw, ddd, pref)
             fx = factor*dx; fy = factor*dy; fz = factor*dz
-            Atomix.@atomic Fx[i] += fx; Atomix.@atomic Fy[i] += fy; Atomix.@atomic Fz[i] += fz
             Atomix.@atomic Fx[j] -= fx; Atomix.@atomic Fy[j] -= fy; Atomix.@atomic Fz[j] -= fz
+            li[t] = i; lx[t] = fx; ly[t] = fy; lz[t] = fz
         end
     end
+    @synchronize
+    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
 end
 
 @kernel function _k_energy_lj!(E, @Const(rx), @Const(ry), @Const(rz),
@@ -213,13 +256,13 @@ function compute_energy!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
 end
 
 function compute_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where {T, Acc}
-    dev = _dev(cff); wg = _wg(cff); g = cff.gpu::GPUState
+    dev = _dev(cff); g = cff.gpu::GPUState
     _upload_positions!(cff)
     fill!(g.Fx, zero(Acc)); fill!(g.Fy, zero(Acc)); fill!(g.Fz, zero(Acc))
     nlj = length(cff.lj.i); nhb = length(cff.hb.i); nes = length(cff.es.i)
-    nlj > 0 && _k_force_lj!(dev, wg)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=nlj)
-    nhb > 0 && _k_force_hb!(dev, wg)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=nhb)
-    nes > 0 && _k_force_es!(dev, wg)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=nes)
+    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=nlj)
+    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=nhb)
+    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=nes)
     _KA.synchronize(dev)
     copyto!(g.hFx, g.Fx); copyto!(g.hFy, g.Fy); copyto!(g.hFz, g.Fz)
     F = cff.F

@@ -15,7 +15,7 @@ using BiochemicalAlgorithms: CubicSwitchingFunction, _f_lj_factor, _f_hb_factor,
 import KernelAbstractions as KA
 
 const KGPUExt = Base.get_extension(BiochemicalAlgorithms, :BiochemicalAlgorithmsGPUExt)
-const WG = 256   # workgroup size of the GPU backend
+const WG = KGPUExt._WG
 
 # atoms on a jittered grid with 2 Å spacing (no overlaps), inside a 12 Å box
 function kernel_positions(::Type{T}, natoms) where T
