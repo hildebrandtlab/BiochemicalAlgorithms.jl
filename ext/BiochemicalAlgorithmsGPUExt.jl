@@ -260,9 +260,11 @@ function compute_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
     _upload_positions!(cff)
     fill!(g.Fx, zero(Acc)); fill!(g.Fy, zero(Acc)); fill!(g.Fz, zero(Acc))
     nlj = length(cff.lj.i); nhb = length(cff.hb.i); nes = length(cff.es.i)
-    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=nlj)
-    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=nhb)
-    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=nes)
+    # whole workgroups, so every thread is live at `@synchronize`; the kernels
+    # skip the padding pairs (n > N) themselves
+    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=cld(nlj, _WG) * _WG)
+    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=cld(nhb, _WG) * _WG)
+    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=cld(nes, _WG) * _WG)
     _KA.synchronize(dev)
     copyto!(g.hFx, g.Fx); copyto!(g.hFy, g.Fy); copyto!(g.hFz, g.Fz)
     F = cff.F

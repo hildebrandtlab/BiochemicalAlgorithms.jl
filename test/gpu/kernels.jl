@@ -95,22 +95,23 @@ end
         sw = CubicSwitchingFunction{T}(T(8), T(6))
         pref = T(332); ddd = rand(Bool)
 
-        @testset "$T, periodic = $periodic, $name" begin
+        # exact, and padded to whole workgroups as `compute_forces!` launches them
+        @testset "$T, periodic = $periodic, $name, ndrange = $nd" for nd in (N, cld(N, WG) * WG)
             ref = host_forces((n, sq) -> _f_lj_factor(sq, A[n], B[n], S[n], sw), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_lj!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = N)
+                KGPUExt._k_force_lj!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
 
             ref = host_forces((n, sq) -> _f_hb_factor(sq, A[n], B[n], S[n], sw), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_hb!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = N)
+                KGPUExt._k_force_hb!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
 
             ref = host_forces((n, sq) -> _f_es_factor(sq, Q[n], S[n], sw, ddd, pref), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_es!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, Q, S, sw, ddd, pref, box..., N; ndrange = N)
+                KGPUExt._k_force_es!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, Q, S, sw, ddd, pref, box..., N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
         end
