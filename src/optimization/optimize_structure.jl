@@ -15,8 +15,10 @@ is not updated during the optimization, except right before a callback fires, an
 is fully synchronized when the optimization finishes.
 
 Force fields with a component `compile` does not support are optimized through
-the slower reference path instead, which ignores `accumulation`, `backend`,
-`update_frequency` and `max_displacement`.
+the slower reference path instead, with a warning. That path cannot honor
+`accumulation`, `backend`, `update_frequency` or `max_displacement`, so passing
+any of them with a value other than its default throws an `ArgumentError`
+instead of being ignored.
 
 After the optimization, `atoms(system).F` holds zero forces on constrained atoms.
 
@@ -54,9 +56,18 @@ function optimize_structure!(ff::ForceField{T};
         kwargs...) where T
 
     if !all(_is_compilable, ff.components)
+        # the reference path would silently ignore these; a warning is easy to miss
+        ignored = String[]
+        accumulation === T     || push!(ignored, "accumulation = $accumulation")
+        backend === :serial    || push!(ignored, "backend = :$backend")
+        update_frequency == 0  || push!(ignored, "update_frequency = $update_frequency")
+        max_displacement == -1 || push!(ignored, "max_displacement = $max_displacement")
+        isempty(ignored) || throw(ArgumentError(
+            "optimize_structure!: force field has components that cannot be compiled, " *
+            "so only the reference path is available, which does not support " *
+            join(ignored, ", ") * ". Remove these options or the uncompilable components."))
         @warn "optimize_structure!: force field has components that cannot be compiled; " *
-            "using the slower reference path (accumulation, backend, update_frequency " *
-            "and max_displacement are ignored)." maxlog=1
+            "using the slower reference path." maxlog=1
         return _optimize_structure_reference!(ff, alg, callback; kwargs...)
     end
 

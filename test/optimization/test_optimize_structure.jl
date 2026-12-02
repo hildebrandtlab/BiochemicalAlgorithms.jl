@@ -107,6 +107,12 @@ end
     @test_logs (:warn, r"reference path") match_mode=:any optimize_structure!(ff; maxiters = 20)
     @test compute_energy!(ff) < e_before
 
+    # options the reference path cannot honor are rejected, not ignored
+    for kw in ((; accumulation = Float32), (; backend = :threads), (; backend = :gpu),
+               (; update_frequency = 5), (; max_displacement = 1.0))
+        @test_throws ArgumentError optimize_structure!(ff; maxiters = 1, kw...)
+    end
+
     # force fields without nonbonded terms stay on the compiled path
     sys2 = load_pdb(ball_data_path("../test/data/AlaAla.pdb"), Float64)
     infer_topology!(sys2, FragmentDB{Float64}())

@@ -52,8 +52,11 @@ function alaglyser(T = Float64)
 end
 
 # a component `compile` cannot handle (forces the reference path)
-struct DummyComponent{T} <: BiochemicalAlgorithms.AbstractForceFieldComponent{T} end
-BiochemicalAlgorithms.compute_energy!(::DummyComponent) = 0.0
+struct DummyComponent{T} <: BiochemicalAlgorithms.AbstractForceFieldComponent{T}
+    energy::Dict{String, T}   # read by compute_energy!(::ForceField)
+end
+DummyComponent{T}() where T = DummyComponent{T}(Dict{String, T}("Dummy" => zero(T)))
+BiochemicalAlgorithms.compute_energy!(::DummyComponent{T}) where T = zero(T)
 BiochemicalAlgorithms.compute_forces!(::DummyComponent) = nothing
 
 accs = REG !== nothing && REG.f64 ? (Float32, Float64) : (Float32,)
@@ -182,7 +185,11 @@ tol(acc) = acc === Float64 ? (etol = 1e-6, ftol = 1e-6) : (etol = 1e-1, ftol = 1
         end
         # uncompilable components must not silently drop the :gpu request
         push!(ff.components, DummyComponent{Float64}())
-        @test_throws ArgumentError optimize_structure!(ff; backend = :gpu, maxiters = 1)
+        @test_throws ArgumentError compile(ff; backend = :gpu)
+        kernels = launched_kernels() do
+            @test_throws ArgumentError optimize_structure!(ff; backend = :gpu, maxiters = 1)
+        end
+        IS_CUDA && @test !any(k -> occursin("_k_", k), kernels)
     end
 end
 
