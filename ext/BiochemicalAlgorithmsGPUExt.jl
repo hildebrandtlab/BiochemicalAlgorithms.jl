@@ -104,8 +104,12 @@ _backend_upload_pairs!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where {T
 
 function _upload_positions!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where {T, Acc}
     g = cff.gpu::GPUState
+    # `cff.gpu` is untyped, so the host array types have to be asserted here (see
+    # `_backend_init!`). Otherwise, every element access is dispatched dynamically.
+    hx = g.hx::Vector{Acc}; hy = g.hy::Vector{Acc}; hz = g.hz::Vector{Acc}
+    r = cff.r
     @inbounds for k in 1:cff.natoms
-        rk = cff.r[k]; g.hx[k] = rk[1]; g.hy[k] = rk[2]; g.hz[k] = rk[3]
+        rk = r[k]; hx[k] = rk[1]; hy[k] = rk[2]; hz[k] = rk[3]
     end
     copyto!(g.rx, g.hx); copyto!(g.ry, g.hy); copyto!(g.rz, g.hz)
     nothing
@@ -268,8 +272,10 @@ function compute_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
     _KA.synchronize(dev)
     copyto!(g.hFx, g.Fx); copyto!(g.hFy, g.Fy); copyto!(g.hFz, g.Fz)
     F = cff.F
+    # asserted for the same reason as in `_upload_positions!`
+    hFx = g.hFx::Vector{Acc}; hFy = g.hFy::Vector{Acc}; hFz = g.hFz::Vector{Acc}
     @inbounds for k in 1:cff.natoms
-        F[k] = Vector3{Acc}(g.hFx[k], g.hFy[k], g.hFz[k])
+        F[k] = Vector3{Acc}(hFx[k], hFy[k], hFz[k])
     end
     _force_bonded!(F, cff)     # cheap, irregular -> host
     _apply_constraints!(cff)
