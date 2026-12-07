@@ -1,0 +1,11 @@
+[deps]
+BiochemicalAlgorithms = "9d651bdf-8945-47d1-9188-34e269d8f7b5"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[extras]
+CUDA_Runtime_jll = "76a88914-d11a-5bdc-97e0-2f5a05c973a2"
+
+[sources.BiochemicalAlgorithms]
+path = "../.."
