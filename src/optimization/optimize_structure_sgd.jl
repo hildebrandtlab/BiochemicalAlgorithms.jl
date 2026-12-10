@@ -42,6 +42,9 @@ function create_interaction_batches!(cff::CompiledForceField{T,Acc}, batchsize::
 
     # generate a new permutation of the interactions
     shuffle_interactions!(cff; seed)
+    # device backends keep their own copy of the pair arrays: bring it into the
+    # shuffled order, so the batch ranges below index it correctly
+    _backend_upload_pairs!(cff)
 
     counts = (
         stretch=length(cff.stretch.i),
@@ -208,6 +211,16 @@ function _epoch_minibatch_callback(
 end
 
 
+_is_host_backend(cff::CompiledForceField) = cff.backend isa Union{SerialBackend, ThreadedBackend}
+
+# Mini-batch evaluation for device backends (energy / forces of the interactions
+# in one `InteractionBatch`); implemented by the GPU extension.
+_batch_energy(cff::CompiledForceField, batch) = throw(ArgumentError(
+    "optimize_structure_mini!: no mini-batch evaluation for backend $(typeof(cff.backend))"))
+_batch_forces!(cff::CompiledForceField, batch) = throw(ArgumentError(
+    "optimize_structure_mini!: no mini-batch evaluation for backend $(typeof(cff.backend))"))
+
+
 function _partition_range(count::Integer, nbatches::Integer, batch::Integer)
     count <= 0 && return 1:0
     nbatches <= 1 && return 1:count
@@ -243,6 +256,8 @@ function _compute_energy_loss(r::AbstractVector, p::MiniBatchParams{T,Acc}) wher
     set_positions_flat!(p.cff, r)
     batch = p.batches[p.current_batch_idx]
     r_coords = p.cff.r
+
+    _is_host_backend(p.cff) || return Float64(_batch_energy(p.cff, batch))
 
     if p.cff.backend == BiochemicalAlgorithms.SerialBackend()
         stretchp = isempty(batch.stretch_range) ? zero(Acc) : _sum_stretch(r_coords, p.cff.stretch, first(batch.stretch_range), last(batch.stretch_range))
@@ -311,6 +326,12 @@ function _compute_grad!(grad::AbstractVector, r::AbstractVector, p::MiniBatchPar
     # load coordinates only; see _compute_energy_loss -- no mid-epoch rebuild
     set_positions_flat!(p.cff, r)
     batch = p.batches[p.current_batch_idx]
+
+    if !_is_host_backend(p.cff)
+        _batch_forces!(p.cff, batch)
+        gradient_flat!(grad, p.cff)
+        return nothing
+    end
 
     F = p.cff.F
     fill!(F, zero(Vector3{Acc}))

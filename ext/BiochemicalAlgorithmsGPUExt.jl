@@ -26,7 +26,9 @@ import BiochemicalAlgorithms:
     _GPU_DEVICE, _make_gpu_backend, _backend_init!, _backend_upload_pairs!,
     compute_energy!, compute_forces!,
     _finish_energy!, _force_bonded!, _apply_constraints!,
-    _f_lj_factor, _f_hb_factor, _f_es_factor, _e_lj_pair, _e_hb_pair, _e_es_pair
+    _f_lj_factor, _f_hb_factor, _f_es_factor, _e_lj_pair, _e_hb_pair, _e_es_pair,
+    _batch_energy, _batch_forces!,
+    _sum_stretch, _sum_bend, _sum_torsion, _accum_stretch!, _accum_bend!, _accum_torsion!
 
 const _KA = KernelAbstractions
 
@@ -150,12 +152,13 @@ end
 end
 
 @kernel function _k_force_lj!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global, Linear); t = @index(Local, Linear)
+        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, n0, N)
+    k = @index(Global, Linear); t = @index(Local, Linear)
     li = @localmem Int32 (_WG,)
     lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
-    if n <= N
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_lj_factor(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
@@ -165,16 +168,17 @@ end
         end
     end
     @synchronize
-    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
+    k <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - k)))
 end
 
 @kernel function _k_force_hb!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global, Linear); t = @index(Local, Linear)
+        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, n0, N)
+    k = @index(Global, Linear); t = @index(Local, Linear)
     li = @localmem Int32 (_WG,)
     lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
-    if n <= N
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_hb_factor(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
@@ -184,16 +188,17 @@ end
         end
     end
     @synchronize
-    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
+    k <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - k)))
 end
 
 @kernel function _k_force_es!(Fx, Fy, Fz, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(Q), @Const(S), sw, ddd, pref, Lx, Ly, Lz, N)
-    n = @index(Global, Linear); t = @index(Local, Linear)
+        @Const(I), @Const(J), @Const(Q), @Const(S), sw, ddd, pref, Lx, Ly, Lz, n0, N)
+    k = @index(Global, Linear); t = @index(Local, Linear)
     li = @localmem Int32 (_WG,)
     lx = @localmem eltype(Fx) (_WG,); ly = @localmem eltype(Fx) (_WG,); lz = @localmem eltype(Fx) (_WG,)
-    if n <= N
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             factor = _f_es_factor(dx*dx + dy*dy + dz*dz, Q[n], S[n], sw, ddd, pref)
@@ -203,14 +208,15 @@ end
         end
     end
     @synchronize
-    n <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - n)))
+    k <= N && _add_i_runs!(Fx, Fy, Fz, li, lx, ly, lz, t, min(_WG, t + (N - k)))
 end
 
 @kernel function _k_energy_lj!(E, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global)
-    if n <= N
+        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, n0, N)
+    k = @index(Global)
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             E[n] = _e_lj_pair(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
@@ -219,10 +225,11 @@ end
 end
 
 @kernel function _k_energy_hb!(E, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, N)
-    n = @index(Global)
-    if n <= N
+        @Const(I), @Const(J), @Const(A), @Const(B), @Const(S), sw, Lx, Ly, Lz, n0, N)
+    k = @index(Global)
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             E[n] = _e_hb_pair(dx*dx + dy*dy + dz*dz, A[n], B[n], S[n], sw)
@@ -231,10 +238,11 @@ end
 end
 
 @kernel function _k_energy_es!(E, @Const(rx), @Const(ry), @Const(rz),
-        @Const(I), @Const(J), @Const(Q), @Const(S), sw, ddd, pref, Lx, Ly, Lz, N)
-    n = @index(Global)
-    if n <= N
+        @Const(I), @Const(J), @Const(Q), @Const(S), sw, ddd, pref, Lx, Ly, Lz, n0, N)
+    k = @index(Global)
+    if k <= N
         @inbounds begin
+            n = n0 + k
             i = I[n]; j = J[n]
             dx, dy, dz = _kdisp(rx[i] - rx[j], ry[i] - ry[j], rz[i] - rz[j], Lx, Ly, Lz)
             E[n] = _e_es_pair(dx*dx + dy*dy + dz*dz, Q[n], S[n], sw, ddd, pref)
@@ -249,9 +257,9 @@ function compute_energy!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
     dev = _dev(cff); wg = _wg(cff); g = cff.gpu::GPUState
     _upload_positions!(cff)
     nlj = length(cff.lj.i); nhb = length(cff.hb.i); nes = length(cff.es.i)
-    nlj > 0 && _k_energy_lj!(dev, wg)(g.lj_e, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=nlj)
-    nhb > 0 && _k_energy_hb!(dev, wg)(g.hb_e, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=nhb)
-    nes > 0 && _k_energy_es!(dev, wg)(g.es_e, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=nes)
+    nlj > 0 && _k_energy_lj!(dev, wg)(g.lj_e, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], 0, nlj; ndrange=nlj)
+    nhb > 0 && _k_energy_hb!(dev, wg)(g.hb_e, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], 0, nhb; ndrange=nhb)
+    nes > 0 && _k_energy_es!(dev, wg)(g.es_e, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor, cff.box[1], cff.box[2], cff.box[3], 0, nes; ndrange=nes)
     _KA.synchronize(dev)
     vdw   = nlj > 0 ? Acc(sum(g.lj_e)) : zero(Acc)
     hbond = nhb > 0 ? Acc(sum(g.hb_e)) : zero(Acc)
@@ -266,9 +274,9 @@ function compute_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
     nlj = length(cff.lj.i); nhb = length(cff.hb.i); nes = length(cff.es.i)
     # whole workgroups, so every thread is live at `@synchronize`; the kernels
     # skip the padding pairs (n > N) themselves
-    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nlj; ndrange=cld(nlj, _WG) * _WG)
-    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], nhb; ndrange=cld(nhb, _WG) * _WG)
-    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], nes; ndrange=cld(nes, _WG) * _WG)
+    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], 0, nlj; ndrange=cld(nlj, _WG) * _WG)
+    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], 0, nhb; ndrange=cld(nhb, _WG) * _WG)
+    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], 0, nes; ndrange=cld(nes, _WG) * _WG)
     _KA.synchronize(dev)
     copyto!(g.hFx, g.Fx); copyto!(g.hFy, g.Fy); copyto!(g.hFz, g.Fz)
     F = cff.F
@@ -279,6 +287,62 @@ function compute_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}) where 
     end
     _force_bonded!(F, cff)     # cheap, irregular -> host
     _apply_constraints!(cff)
+    nothing
+end
+
+# ---------------------------------------------------------------------------
+#  Mini-batch evaluation (optimize_structure_mini!)
+#
+#  `b` holds index ranges into the (shuffled) interaction arrays. The device
+#  pair arrays are re-uploaded after every shuffle (`create_interaction_batches!`
+#  calls `_backend_upload_pairs!`), so host ranges index the device arrays
+#  directly. Nonbonded ranges run on the GPU, bonded ranges on the host, as in
+#  the full evaluation.
+# ---------------------------------------------------------------------------
+@inline _lo(rg) = first(rg) - 1     # kernel offset n0 for a range
+
+function _batch_energy(cff::CompiledForceField{T, Acc, <:KAGPUBackend}, b) where {T, Acc}
+    dev = _dev(cff); wg = _wg(cff); g = cff.gpu::GPUState
+    _upload_positions!(cff)
+    nlj = length(b.ljp_range); nhb = length(b.hb_range); nes = length(b.es_range)
+    nlj > 0 && _k_energy_lj!(dev, wg)(g.lj_e, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], _lo(b.ljp_range), nlj; ndrange=nlj)
+    nhb > 0 && _k_energy_hb!(dev, wg)(g.hb_e, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], _lo(b.hb_range), nhb; ndrange=nhb)
+    nes > 0 && _k_energy_es!(dev, wg)(g.es_e, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor, cff.box[1], cff.box[2], cff.box[3], _lo(b.es_range), nes; ndrange=nes)
+
+    # bonded terms on the host while the kernels run
+    r = cff.r
+    e = zero(Acc)
+    isempty(b.stretch_range)  || (e += _sum_stretch(r, cff.stretch, first(b.stretch_range), last(b.stretch_range)))
+    isempty(b.bend_range)     || (e += _sum_bend(r, cff.bend, first(b.bend_range), last(b.bend_range)))
+    isempty(b.torsion_range)  || (e += _sum_torsion(r, cff.proper, first(b.torsion_range), last(b.torsion_range)))
+    isempty(b.improper_range) || (e += _sum_torsion(r, cff.improper, first(b.improper_range), last(b.improper_range)))
+
+    _KA.synchronize(dev)
+    nlj > 0 && (e += Acc(sum(view(g.lj_e, b.ljp_range))))
+    nhb > 0 && (e += Acc(sum(view(g.hb_e, b.hb_range))))
+    nes > 0 && (e += Acc(sum(view(g.es_e, b.es_range))))
+    e
+end
+
+function _batch_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}, b) where {T, Acc}
+    dev = _dev(cff); g = cff.gpu::GPUState
+    _upload_positions!(cff)
+    fill!(g.Fx, zero(Acc)); fill!(g.Fy, zero(Acc)); fill!(g.Fz, zero(Acc))
+    nlj = length(b.ljp_range); nhb = length(b.hb_range); nes = length(b.es_range)
+    nlj > 0 && _k_force_lj!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.lj_i, g.lj_j, g.lj_A, g.lj_B, g.lj_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], _lo(b.ljp_range), nlj; ndrange=cld(nlj, _WG) * _WG)
+    nhb > 0 && _k_force_hb!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.hb_i, g.hb_j, g.hb_A, g.hb_B, g.hb_s, cff.vdw_sw, cff.box[1], cff.box[2], cff.box[3], _lo(b.hb_range), nhb; ndrange=cld(nhb, _WG) * _WG)
+    nes > 0 && _k_force_es!(dev, _WG)(g.Fx, g.Fy, g.Fz, g.rx, g.ry, g.rz, g.es_i, g.es_j, g.es_q, g.es_s, cff.es_sw, cff.distance_dependent_dielectric, cff.es_prefactor_force, cff.box[1], cff.box[2], cff.box[3], _lo(b.es_range), nes; ndrange=cld(nes, _WG) * _WG)
+    _KA.synchronize(dev)
+    copyto!(g.hFx, g.Fx); copyto!(g.hFy, g.Fy); copyto!(g.hFz, g.Fz)
+    F = cff.F; r = cff.r
+    hFx = g.hFx::Vector{Acc}; hFy = g.hFy::Vector{Acc}; hFz = g.hFz::Vector{Acc}
+    @inbounds for k in 1:cff.natoms
+        F[k] = Vector3{Acc}(hFx[k], hFy[k], hFz[k])
+    end
+    isempty(b.stretch_range)  || _accum_stretch!(F, r, cff.stretch, first(b.stretch_range), last(b.stretch_range))
+    isempty(b.bend_range)     || _accum_bend!(F, r, cff.bend, first(b.bend_range), last(b.bend_range))
+    isempty(b.torsion_range)  || _accum_torsion!(F, r, cff.proper, first(b.torsion_range), last(b.torsion_range))
+    isempty(b.improper_range) || _accum_torsion!(F, r, cff.improper, first(b.improper_range), last(b.improper_range))
     nothing
 end
 
