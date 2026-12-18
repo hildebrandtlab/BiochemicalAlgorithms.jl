@@ -175,6 +175,30 @@ end
     end
 end
 
+@testitem "Optimize structure/minibatch protein" begin
+    for T in [Float32, Float64]
+        sys = load_pdb(ball_data_path("../test/data/bpti.pdb"), T)
+        infer_topology!(sys, FragmentDB{T}())
+
+        us = map([:serial, :threads]) do backend
+            s = deepcopy(sys)
+            cff = compile(AmberFF(s); backend)
+            e_before = compute_energy!(cff)
+
+            sol = optimize_structure_mini!(cff; epochs=10, batchsize=50_000)
+            @test Int(sol.retcode) == 0
+            @test all(isfinite, sol.u)
+            @test T.(sol.u) == collect(Iterators.flatten(atoms(s).r))
+
+            e_after = compute_energy!(cff)
+            @test e_after < e_before / 2
+            @test compute_energy!(cff.ff) ≈ e_after rtol=1e-3
+            sol.u
+        end
+        @test us[1] ≈ us[2] rtol=1e-3
+    end
+end
+
 # ========== BACKEND CONSISTENCY TESTS ==========
 
 @testitem "Optimize structure/minibatch thread consistency" begin
@@ -371,8 +395,8 @@ end
     
     # Verify callback received batch losses (smaller than full system)
     @test length(callback_losses) > 0
-    # Batch losses should be normalized per-interaction, so generally smaller
-    # than full system energy
+    # Each loss is the plain sum of the energies of the interactions in one batch. It is
+    # not normalized by the number of interactions.
     @test all(l isa Float64 for l in callback_losses)
 end
 
