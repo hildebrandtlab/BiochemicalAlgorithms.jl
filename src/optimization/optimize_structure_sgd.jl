@@ -35,13 +35,69 @@ mutable struct MiniBatchParams{T,Acc}
     cff::CompiledForceField{T,Acc}
     batches::Vector{InteractionBatch}
     current_batch_idx::Int
+
+    # how to rebuild the batches when atoms move too far within an epoch
+    batchsize::Int
+    pair_buffer::Acc
+    refresh_seed::Int                  # seed of the next early refresh
+
+    # positions the batches were built from, and how far atoms have moved since
+    r_at_refresh::Vector{Vector3{Acc}}
+    max_displacement::Acc              # largest displacement seen in this epoch
+    early_refreshes::Int               # number of early refreshes in this epoch
+end
+
+# without a pair buffer, batches hold all listed pairs
+function MiniBatchParams(cff::CompiledForceField{T,Acc}, batches::Vector{InteractionBatch}, current_batch_idx::Int;
+        batchsize::Int=10, pair_buffer::Real=Inf, refresh_seed::Int=42) where {T,Acc}
+    MiniBatchParams{T,Acc}(cff, batches, current_batch_idx, batchsize, Acc(pair_buffer), refresh_seed,
+        copy(cff.r), zero(Acc), 0)
 end
 
 
-function create_interaction_batches!(cff::CompiledForceField{T,Acc}, batchsize::Integer=10; seed::Int=42) where {T,Acc}
+# Gap between `nonbonded_cutoff` and the largest interaction cutoff. A larger pair
+# buffer has no effect, since the pair list ends at `nonbonded_cutoff`.
+function _cutoff_gap(cff::CompiledForceField{T,Acc}) where {T,Acc}
+    nbc = _nonbonded_component(cff.ff)
+    nbc === nothing && return typemax(Acc)
+    max(zero(Acc), Acc(nbc.cache.nonbonded_cutoff) - max(cff.vdw_sw.cutoff, cff.es_sw.cutoff))
+end
+
+
+# Move the pairs within `cutoff` to the front of the pair arrays, keeping the order
+# within both groups, and return their number.
+function _partition_pairs!(cff::CompiledForceField{T,Acc}, p::Union{PairLJArrays{Acc},PairESArrays{Acc}}, cutoff::Acc) where {T,Acc}
+    n = length(p.i)
+    isfinite(cutoff) || return n
+
+    r = cff.r
+    sq_cutoff = cutoff^2
+    near = Vector{Bool}(undef, n)
+    @inbounds for k in 1:n
+        near[k] = squared_norm(_disp(r[p.i[k]], r[p.j[k]], cff.box)) <= sq_cutoff
+    end
+    nnear = count(near)
+    nnear == n && return n
+
+    perm = append!(findall(near), findall(!, near))
+    for name in fieldnames(typeof(p))
+        _permute_rows!(getfield(p, name), perm)
+    end
+    nnear
+end
+
+
+# Batches cover the bonded interactions and all listed pairs within the interaction
+# cutoff + `pair_buffer` at the current coordinates `cff.r`. The other pairs stay at
+# the end of the pair arrays, where full evaluations still see them.
+function create_interaction_batches!(cff::CompiledForceField{T,Acc}, batchsize::Integer=10; seed::Int=42, pair_buffer::Real=Inf) where {T,Acc}
 
     # generate a new permutation of the interactions
     shuffle_interactions!(cff; seed)
+    buffer = Acc(pair_buffer)
+    nljp = _partition_pairs!(cff, cff.lj, cff.vdw_sw.cutoff + buffer)
+    nhb = _partition_pairs!(cff, cff.hb, cff.vdw_sw.cutoff + buffer)
+    nes = _partition_pairs!(cff, cff.es, cff.es_sw.cutoff + buffer)
     # device backends keep their own copy of the pair arrays: bring it into the
     # shuffled order, so the batch ranges below index it correctly
     _backend_upload_pairs!(cff)
@@ -51,9 +107,9 @@ function create_interaction_batches!(cff::CompiledForceField{T,Acc}, batchsize::
         bend=length(cff.bend.i),
         torsion=length(cff.proper.i),
         improper=length(cff.improper.i),
-        ljp=length(cff.lj.i),
-        es=length(cff.es.i),
-        hb=length(cff.hb.i),
+        ljp=nljp,
+        es=nes,
+        hb=nhb,
     )
 
     ninteractions = sum(counts)
@@ -97,6 +153,21 @@ with the following default values:
 The learning rate is applied through [`set_learning_rate!`](@ref), which currently
 supports Optimisers.jl rules (`OptimizationOptimisers`).
 
+# Pair selection
+The pair list reaches up to `nonbonded_cutoff`, but pairs beyond `vdw_cutoff` or
+`electrostatic_cutoff` do not interact. Batches therefore only hold pairs within the
+respective interaction cutoff + `pair_buffer`, selected again at the start of every epoch.
+ - `pair_buffer = nothing` — buffer in Å. By default, half of the gap between
+   `nonbonded_cutoff` and the larger interaction cutoff (2.5 Å for the default cutoffs
+   of [`AmberFF`](@ref)).
+
+No pair can come into range unnoticed as long as no atom moves further than
+`pair_buffer / 2` from where the batches were built, and no further than the
+`max_displacement` of `cff` (see [`compile`](@ref)) from where the pair list was built.
+If an atom does, the pairs are selected again early and the epoch continues with its
+remaining steps on the new batches. Small buffers thus make batches cheaper, but can cause
+many early refreshes. The largest displacement per epoch is logged at the `Info` level.
+
 # Convergence
 By default, the optimization runs for `epochs` epochs. It stops earlier if a force
 tolerance is given and the forces of the full force field (not of a single batch)
@@ -107,7 +178,7 @@ satisfy it. If both tolerances are given, both have to be satisfied.
    kJ/(mol Å)
  - `force_check_interval::Int = 1` — check the forces every `force_check_interval` epochs
 """
-function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, force_rms_tol::Union{Nothing,Real}=nothing, force_max_tol::Union{Nothing,Real}=nothing, force_check_interval::Int=1, kwargs...) where {T,Acc}
+function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, force_rms_tol::Union{Nothing,Real}=nothing, force_max_tol::Union{Nothing,Real}=nothing, force_check_interval::Int=1, pair_buffer::Union{Nothing,Real}=nothing, kwargs...) where {T,Acc}
     lr_schedule_unit in (:epoch, :iteration) ||
         throw(ArgumentError("lr_schedule_unit must be :epoch or :iteration, got :$lr_schedule_unit"))
     for (name, tol) in (("force_rms_tol", force_rms_tol), ("force_max_tol", force_max_tol))
@@ -115,12 +186,18 @@ function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=Optimizati
     end
     force_check_interval > 0 ||
         throw(ArgumentError("force_check_interval must be positive, got $force_check_interval"))
+    pair_buffer === nothing || pair_buffer >= 0 ||
+        throw(ArgumentError("pair_buffer must not be negative, got $pair_buffer"))
+    buffer = pair_buffer === nothing ? _cutoff_gap(cff) / 2 : Acc(pair_buffer)
 
     r0 = collect(Float64, Iterators.flatten(atoms(cff.ff.system).r))
 
-    batches = create_interaction_batches!(cff, batchsize; seed=seed)
+    # pairs are selected by distance, so `cff` has to be at the start coordinates
+    prepare_eval!(cff, r0)
+    batches = create_interaction_batches!(cff, batchsize; seed=seed, pair_buffer=buffer)
 
-    state = MiniBatchParams(cff, batches, 1)
+    # early refreshes use seeds after those of the epochs
+    state = MiniBatchParams(cff, batches, 1; batchsize, pair_buffer=buffer, refresh_seed=seed + epochs)
 
     optf = Optimization.OptimizationFunction(
         (r, p=nothing) -> begin
@@ -173,12 +250,23 @@ function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=Optimizati
         prob,
         alg;
         callback=combined_callback,
-        maxiters=max(1, epochs * epoch_steps[]),
+        maxiters=_max_steps(cff, epochs, batchsize),
         kwargs...
     )
 
     finalize_optimization!(cff, sol.u)
     sol
+end
+
+
+# Upper bound on the number of solver steps in `epochs` epochs. The number of batches
+# changes between epochs, and the callback ends the optimization. It must do so before
+# `maxiters` is reached: Optimisers.jl solvers would then return the coordinates with the
+# lowest batch loss, and batch losses of different batches are not comparable.
+function _max_steps(cff::CompiledForceField, epochs::Int, batchsize::Int)
+    nbonded = length(cff.stretch.i) + length(cff.bend.i) + length(cff.proper.i) + length(cff.improper.i)
+    npairs = cff.natoms * (cff.natoms - 1)   # vdW or hydrogen bond, and electrostatics
+    max(1, epochs) * max(1, cld(nbonded + npairs, batchsize)) + 1
 end
 
 
@@ -217,6 +305,9 @@ function _epoch_minibatch_callback(
 
     if iters_in_epoch[] >= epoch_steps[]
         done_epochs[] += 1
+        @info "optimize_structure_mini!: epoch $(done_epochs[])" max_displacement=p.max_displacement safe_displacement=_safe_displacement(p) early_refreshes=p.early_refreshes
+        p.max_displacement = zero(Acc)
+        p.early_refreshes = 0
         done_epochs[] >= epochs && return true
 
         r0 = opt_state.u
@@ -289,19 +380,40 @@ end
 
 function _refresh_minibatches!(p::MiniBatchParams{T,Acc}, r0; batchsize::Int, seed::Int=42) where {T,Acc}
     prepare_eval!(p.cff, r0)
-    p.batches = create_interaction_batches!(p.cff, batchsize; seed)
+    p.batches = create_interaction_batches!(p.cff, batchsize; seed, pair_buffer=p.pair_buffer)
     p.current_batch_idx = 1
+    copyto!(p.r_at_refresh, p.cff.r)
     return max(1, length(p.batches))
 end
 
 
+# Largest displacement since the last refresh for which no pair outside of the batches
+# can have reached an interaction cutoff: two atoms approach each other by at most twice
+# the displacement.
+_safe_displacement(p::MiniBatchParams) = p.pair_buffer / 2
+
+
+# Load the coordinates `r` for evaluating the current batch. The pair list must not be
+# rebuilt on its own here: a rebuild re-lowers lj/hb/es in reference order, which
+# corrupts the ranges of the current batches. If atoms moved too far for the current
+# batches or the pair list, both are refreshed together instead.
+function _load_positions!(p::MiniBatchParams{T,Acc}, r::AbstractVector) where {T,Acc}
+    cff = p.cff
+    set_positions_flat!(cff, r)
+
+    displacement = _max_displacement(cff.r, p.r_at_refresh)
+    p.max_displacement = max(p.max_displacement, displacement)
+    if displacement > _safe_displacement(p) || _max_displacement(cff) > cff.max_displacement
+        _refresh_minibatches!(p, r; batchsize=p.batchsize, seed=p.refresh_seed)
+        p.refresh_seed += 1
+        p.early_refreshes += 1
+    end
+    nothing
+end
+
+
 function _compute_energy_loss(r::AbstractVector, p::MiniBatchParams{T,Acc}) where {T,Acc}
-    # Load coordinates ONLY -- never rebuild the pair list mid-epoch. A rebuild
-    # re-lowers lj/hb/es in reference order without re-shuffling/re-partitioning,
-    # which corrupts this epoch's batch ranges (and is serial O(#pairs), killing
-    # thread-scaling). The rebuild+shuffle+repartition happens once per epoch in
-    # _refresh_minibatches!.
-    set_positions_flat!(p.cff, r)
+    _load_positions!(p, r)
     batch = p.batches[p.current_batch_idx]
     r_coords = p.cff.r
 
@@ -371,8 +483,7 @@ end
 
 
 function _compute_grad!(grad::AbstractVector, r::AbstractVector, p::MiniBatchParams{T,Acc}) where {T,Acc}
-    # load coordinates only; see _compute_energy_loss -- no mid-epoch rebuild
-    set_positions_flat!(p.cff, r)
+    _load_positions!(p, r)
     batch = p.batches[p.current_batch_idx]
 
     if !_is_host_backend(p.cff)

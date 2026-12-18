@@ -464,10 +464,13 @@ function _nonbonded_component(ff::ForceField)
 end
 
 # largest atomic displacement since the last pair-list build
-function _max_displacement(cff::CompiledForceField{T,Acc}) where {T,Acc}
+_max_displacement(cff::CompiledForceField) = _max_displacement(cff.r, cff.r_at_last_build)
+
+# largest distance between corresponding positions in `r` and `r_ref`
+function _max_displacement(r::Vector{Vector3{Acc}}, r_ref::Vector{Vector3{Acc}}) where {Acc}
     maxd2 = zero(Acc)
-    @inbounds for k in 1:cff.natoms
-        d2 = squared_norm(cff.r[k] - cff.r_at_last_build[k])
+    @inbounds for k in eachindex(r, r_ref)
+        d2 = squared_norm(r[k] - r_ref[k])
         d2 > maxd2 && (maxd2 = d2)
     end
     sqrt(maxd2)

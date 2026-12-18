@@ -484,3 +484,99 @@ end
     @test_throws ArgumentError optimize_structure_mini!(cff; force_max_tol=-1)
     @test_throws ArgumentError optimize_structure_mini!(cff; force_rms_tol=1, force_check_interval=0)
 end
+
+@testitem "optimize_structure_mini! pair selection" begin
+    using BiochemicalAlgorithms: MiniBatchParams, create_interaction_batches!, _compute_energy_loss
+    using LinearAlgebra: norm
+    using Base.CoreLogging: Info
+
+    flat(r) = collect(Float64, Iterators.flatten(r))
+    dists(cff, p) = [norm(cff.r[i] - cff.r[j]) for (i, j) in zip(p.i, p.j)]
+
+    # sum of the losses of all batches at the coordinates `r`
+    function total_loss(p, r)
+        sum(eachindex(p.batches)) do k
+            p.current_batch_idx = k
+            _compute_energy_loss(r, p)
+        end
+    end
+
+    @testset "batches hold the pairs within cutoff + buffer, $T" for T in [Float32, Float64]
+        sys = load_pdb(ball_data_path("../test/data/bpti.pdb"), T)
+        infer_topology!(sys, FragmentDB{T}())
+        cff = compile(AmberFF(sys))
+        e = compute_energy!(cff)
+        pairs = Set(zip(cff.es.i, cff.es.j))
+
+        batches = create_interaction_batches!(cff, 20_000; pair_buffer=2.5)
+        for (p, range) in ((cff.lj, :ljp_range), (cff.es, :es_range))
+            n = last(getfield(batches[end], range))
+            @test reduce(vcat, getfield.(batches, range)) == 1:n
+            @test 0 < n < length(p.i)
+            d = dists(cff, p)
+            @test all(<=(17.5 + 1e-3), d[1:n])
+            @test all(>(17.5 - 1e-3), d[n+1:end])
+        end
+
+        # the remaining pairs are still listed, and leaving them out changes nothing
+        @test Set(zip(cff.es.i, cff.es.j)) == pairs
+        @test compute_energy!(cff) ≈ e rtol=1e-4
+        @test total_loss(MiniBatchParams(cff, batches, 1), flat(cff.r)) ≈ e rtol=1e-4
+    end
+
+    # short cutoffs, so that the pair selection also matters for a small system
+    function make_cff(T; kwargs...)
+        sys = load_pdb(ball_data_path("../test/data/AlaAla.pdb"), T)
+        infer_topology!(sys, FragmentDB{T}())
+        compile(AmberFF(sys; nonbonded_cutoff=T(7), vdw_cutoff=T(4), vdw_cuton=T(3),
+            electrostatic_cutoff=T(4), electrostatic_cuton=T(3)); kwargs...)
+    end
+
+    @testset "early refresh, $T, pair_buffer = $pair_buffer" for T in [Float32, Float64], pair_buffer in [0.5, Inf]
+        cff = make_cff(T)
+        batches = create_interaction_batches!(cff, 20; pair_buffer)
+        p = MiniBatchParams(cff, batches, 1; batchsize=20, pair_buffer)
+
+        # within the safe limits: same batches
+        r = flat(cff.r)
+        r[1] += 0.2
+        _compute_energy_loss(r, p)
+        @test p.early_refreshes == 0
+        @test p.batches === batches
+        @test p.max_displacement ≈ 0.2 atol=1e-3
+
+        # past the limit of the pair buffer (0.25 Å) or of the pair list (1.5 Å)
+        r[1:3:30] .+= pair_buffer == 0.5 ? 0.3 : 2
+        _compute_energy_loss(r, p)
+        @test p.early_refreshes == 1
+        @test p.batches !== batches
+        @test p.r_at_refresh == cff.r
+        p.current_batch_idx = 1
+        e = compute_energy!(cff)
+        @test total_loss(p, r) ≈ e rtol=1e-4
+        rebuild_pairlist!(cff)
+        @test compute_energy!(cff) ≈ e rtol=1e-4
+    end
+
+    @testset "optimization with $pair_buffer Å buffer, $T" for T in [Float32, Float64], pair_buffer in [nothing, 0.05]
+        cff = make_cff(T)
+        e = compute_energy!(cff)
+        logs, sol = Test.collect_test_logs(; min_level=Info) do
+            optimize_structure_mini!(cff; epochs=4, batchsize=20, pair_buffer)
+        end
+        epochs = [l for l in logs if startswith(l.message, "optimize_structure_mini!: epoch")]
+        @test length(epochs) == 4
+        for l in epochs
+            @test l.kwargs[:max_displacement] > 0
+            @test l.kwargs[:safe_displacement] ≈ something(pair_buffer, 1.5) / 2
+            if pair_buffer === nothing
+                @test l.kwargs[:early_refreshes] == 0
+                @test l.kwargs[:max_displacement] <= l.kwargs[:safe_displacement]
+            end
+        end
+        pair_buffer === nothing || @test sum(l.kwargs[:early_refreshes] for l in epochs) > 0
+        @test compute_energy!(cff) < e
+    end
+
+    @test_throws ArgumentError optimize_structure_mini!(make_cff(Float64); pair_buffer=-1)
+end

@@ -167,6 +167,39 @@ tol(acc) = acc === Float64 ? (etol = 1e-6, ftol = 1e-6) : (etol = 1e-1, ftol = 1
         end
     end
 
+    @testset "mini-batches match the serial backend" begin
+        for T in (Float32, Float64)
+            T in accs || continue
+            (; etol, ftol) = tol(T)
+            # short cutoffs, so that some listed pairs are left out of the batches
+            opts = (nonbonded_cutoff = T(7), vdw_cutoff = T(4), vdw_cuton = T(3),
+                    electrostatic_cutoff = T(4), electrostatic_cuton = T(3))
+            params = map((:serial, :gpu)) do backend
+                cff = compile(alaala(T; opts...)[2]; backend)
+                batches = BiochemicalAlgorithms.create_interaction_batches!(cff, 50; pair_buffer = 0.5)
+                BiochemicalAlgorithms.MiniBatchParams(cff, batches, 1; batchsize = 50, pair_buffer = 0.5)
+            end
+            ps, pg = params
+            @test last(pg.batches[end].es_range) < length(pg.cff.es.i)
+            r = collect(Float64, Iterators.flatten(ps.cff.r))
+            gs = similar(r); gg = similar(r)
+            # the second pass moves atoms past the buffer, which refreshes the batches
+            for shift in (0.0, 0.4)
+                r[1:3:30] .+= shift
+                for k in eachindex(ps.batches)
+                    k <= min(length(ps.batches), length(pg.batches)) || break
+                    ps.current_batch_idx = pg.current_batch_idx = k
+                    BiochemicalAlgorithms._compute_grad!(gs, r, ps)
+                    BiochemicalAlgorithms._compute_grad!(gg, r, pg)
+                    @test maxabs(gs - gg) <= ftol
+                    @test isapprox(BiochemicalAlgorithms._compute_energy_loss(r, pg),
+                        BiochemicalAlgorithms._compute_energy_loss(r, ps); atol = etol, rtol = etol)
+                end
+                @test ps.early_refreshes == pg.early_refreshes == (shift > 0)
+            end
+        end
+    end
+
     @testset "optimize_structure!(backend = :gpu)" begin
         _, ffs = alaala(Float32)
         optimize_structure!(ffs; backend = :serial)
