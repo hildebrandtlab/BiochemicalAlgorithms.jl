@@ -158,6 +158,23 @@ end
     @show e_final
 end
 
+@testitem "Optimize structure/minibatch constrained atoms" begin
+    for T in [Float32, Float64], backend in [:serial, :threads]
+        sys = load_pdb(ball_data_path("../test/data/AlaAla.pdb"), T)
+        infer_topology!(sys, FragmentDB{T}())
+        constrained = findall(a -> a.element != Elements.H, atoms(sys))
+        free = setdiff(1:natoms(sys), constrained)
+        r_before = copy(atoms(sys).r)
+
+        cff = compile(AmberFF(sys; constrained_atoms=constrained); backend)
+        optimize_structure_mini!(cff; epochs=3, batchsize=8)
+
+        @test atoms(sys).r[constrained] == r_before[constrained]
+        @test all(atoms(sys).r[free] .!= r_before[free])
+        @test all(iszero, atoms(sys).F[constrained])
+    end
+end
+
 # ========== BACKEND CONSISTENCY TESTS ==========
 
 @testitem "Optimize structure/minibatch thread consistency" begin

@@ -411,6 +411,7 @@ function _compute_grad!(grad::AbstractVector, r::AbstractVector, p::MiniBatchPar
         end
     end
 
+    _apply_constraints!(p.cff)
     gradient_flat!(grad, p.cff)
     nothing
 end

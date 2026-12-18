@@ -343,6 +343,7 @@ function _batch_forces!(cff::CompiledForceField{T, Acc, <:KAGPUBackend}, b) wher
     isempty(b.bend_range)     || _accum_bend!(F, r, cff.bend, first(b.bend_range), last(b.bend_range))
     isempty(b.torsion_range)  || _accum_torsion!(F, r, cff.proper, first(b.torsion_range), last(b.torsion_range))
     isempty(b.improper_range) || _accum_torsion!(F, r, cff.improper, first(b.improper_range), last(b.improper_range))
+    _apply_constraints!(cff)
     nothing
 end
 

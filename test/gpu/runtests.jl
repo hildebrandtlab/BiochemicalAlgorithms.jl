@@ -155,6 +155,18 @@ tol(acc) = acc === Float64 ? (etol = 1e-6, ftol = 1e-6) : (etol = 1e-1, ftol = 1
         @test any(!iszero, cff.F[4:end])
     end
 
+    @testset "mini-batches keep constrained atoms fixed" begin
+        for T in (Float32, Float64)
+            T in accs || continue
+            constrained = [1, 2, 3]
+            sys, ff = alaala(T; constrained_atoms = constrained)
+            r_before = copy(atoms(sys).r)
+            optimize_structure_mini!(compile(ff; backend = :gpu); epochs = 2, batchsize = 100)
+            @test atoms(sys).r[constrained] == r_before[constrained]
+            @test all(atoms(sys).r[4:end] .!= r_before[4:end])
+        end
+    end
+
     @testset "optimize_structure!(backend = :gpu)" begin
         _, ffs = alaala(Float32)
         optimize_structure!(ffs; backend = :serial)
