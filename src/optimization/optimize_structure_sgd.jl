@@ -96,10 +96,25 @@ with the following default values:
 
 The learning rate is applied through [`set_learning_rate!`](@ref), which currently
 supports Optimisers.jl rules (`OptimizationOptimisers`).
+
+# Convergence
+By default, the optimization runs for `epochs` epochs. It stops earlier if a force
+tolerance is given and the forces of the full force field (not of a single batch)
+satisfy it. If both tolerances are given, both have to be satisfied.
+ - `force_rms_tol = nothing` — tolerance for the root mean square of the force
+   components of all unconstrained atoms, in kJ/(mol Å)
+ - `force_max_tol = nothing` — tolerance for the largest force on a single atom, in
+   kJ/(mol Å)
+ - `force_check_interval::Int = 1` — check the forces every `force_check_interval` epochs
 """
-function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, kwargs...) where {T,Acc}
+function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, force_rms_tol::Union{Nothing,Real}=nothing, force_max_tol::Union{Nothing,Real}=nothing, force_check_interval::Int=1, kwargs...) where {T,Acc}
     lr_schedule_unit in (:epoch, :iteration) ||
         throw(ArgumentError("lr_schedule_unit must be :epoch or :iteration, got :$lr_schedule_unit"))
+    for (name, tol) in (("force_rms_tol", force_rms_tol), ("force_max_tol", force_max_tol))
+        tol === nothing || tol > 0 || throw(ArgumentError("$name must be positive, got $tol"))
+    end
+    force_check_interval > 0 ||
+        throw(ArgumentError("force_check_interval must be positive, got $force_check_interval"))
 
     r0 = collect(Float64, Iterators.flatten(atoms(cff.ff.system).r))
 
@@ -138,7 +153,8 @@ function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=Optimizati
 
         # did we complete an epoch?
         stop = _epoch_minibatch_callback(
-            opt_state, l, state, iters_in_epoch, epoch_steps, done_epochs, epochs, batchsize, base_seed
+            opt_state, l, state, iters_in_epoch, epoch_steps, done_epochs, epochs, batchsize, base_seed;
+            force_rms_tol, force_max_tol, force_check_interval
         )
 
         # Only compute full energy if trace is enabled and user provided a callback
@@ -192,7 +208,10 @@ function _epoch_minibatch_callback(
     done_epochs::Base.RefValue{Int},
     epochs::Int,
     batchsize::Int,
-    base_seed::Base.RefValue{Int}
+    base_seed::Base.RefValue{Int};
+    force_rms_tol::Union{Nothing,Real}=nothing,
+    force_max_tol::Union{Nothing,Real}=nothing,
+    force_check_interval::Int=1
 ) where {T,Acc}
     iters_in_epoch[] += 1
 
@@ -206,8 +225,37 @@ function _epoch_minibatch_callback(
         epoch_seed = base_seed[] + done_epochs[]
         epoch_steps[] = _refresh_minibatches!(p, r0; batchsize=batchsize, seed=epoch_seed)
         iters_in_epoch[] = 0
+
+        # `_refresh_minibatches!` has loaded the current coordinates and a valid pair list
+        if (force_rms_tol !== nothing || force_max_tol !== nothing) &&
+                done_epochs[] % force_check_interval == 0
+            compute_forces!(p.cff)
+            rms, fmax = _force_norms(p.cff)
+            if (force_rms_tol === nothing || rms <= force_rms_tol) &&
+                    (force_max_tol === nothing || fmax <= force_max_tol)
+                @info "optimize_structure_mini!: forces converged" epoch=done_epochs[] rms_force=rms max_force=fmax
+                return true
+            end
+        end
     end
     return false
+end
+
+
+# Root mean square of the force components over all unconstrained atoms, and the
+# largest force on a single atom, for the forces in `cff.F`
+function _force_norms(cff::CompiledForceField{T,Acc}) where {T,Acc}
+    total = 0.0
+    max2 = 0.0
+    @inbounds for k in 1:cff.natoms
+        cff.constrained_mask[k] && continue
+        f2 = Float64(squared_norm(cff.F[k]))
+        total += f2
+        # `max` keeps NaN, so non-finite forces never count as converged
+        max2 = max(max2, f2)
+    end
+    nfree = count(!, cff.constrained_mask)
+    (sqrt(total / max(1, 3 * nfree)), sqrt(max2))
 end
 
 

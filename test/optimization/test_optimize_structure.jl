@@ -423,3 +423,64 @@ end
         @test_throws ArgumentError BiochemicalAlgorithms.set_learning_rate!(nothing, 0.01)
     end
 end
+
+@testitem "optimize_structure_mini! force convergence" begin
+    for T in [Float32, Float64]
+        function make_cff(; kwargs...)
+            sys = load_pdb(ball_data_path("../test/data/AlaAla.pdb"), T)
+            infer_topology!(sys, FragmentDB{T}())
+            compile(AmberFF(sys; kwargs...))
+        end
+        # RMS force component and largest atom force at the final coordinates
+        function force_norms(cff)
+            compute_forces!(cff)
+            F = [Float64.(f) for (f, c) in zip(cff.F, cff.constrained_mask) if !c]
+            (sqrt(sum(f -> sum(abs2, f), F) / (3 * length(F))), maximum(f -> sqrt(sum(abs2, f)), F))
+        end
+        run!(cff; kwargs...) = optimize_structure_mini!(cff; epochs=50, batchsize=50, kwargs...)
+
+        cff_ref = make_cff()
+        sol_ref = run!(cff_ref)
+        steps_per_epoch = sol_ref.stats.iterations ÷ 50
+
+        @testset "stops early, $T" begin
+            cff = make_cff()
+            sol = run!(cff; force_rms_tol=60)
+            @test sol.stats.iterations < sol_ref.stats.iterations
+            @test force_norms(cff)[1] <= 60
+
+            cff = make_cff()
+            sol = run!(cff; force_max_tol=300)
+            @test sol.stats.iterations < sol_ref.stats.iterations
+            @test force_norms(cff)[2] <= 300
+        end
+
+        @testset "both tolerances have to be satisfied, $T" begin
+            sol = run!(make_cff(); force_rms_tol=1e6, force_max_tol=1e-6)
+            @test sol.stats.iterations == sol_ref.stats.iterations
+        end
+
+        @testset "check interval, $T" begin
+            sol = run!(make_cff(); force_rms_tol=1e6, force_check_interval=3)
+            @test sol.stats.iterations == 3 * steps_per_epoch
+        end
+
+        @testset "unreached tolerance does not change the result, $T" begin
+            sol = run!(make_cff(); force_rms_tol=1e-6)
+            @test sol.u == sol_ref.u
+        end
+
+        @testset "constrained atoms do not count, $T" begin
+            cff = make_cff(; constrained_atoms=[1, 2, 3])
+            compute_forces!(cff)
+            @test all(isapprox.(BiochemicalAlgorithms._force_norms(cff), force_norms(cff); rtol=1e-5))
+        end
+    end
+
+    sys = load_pdb(ball_data_path("../test/data/AlaAla.pdb"))
+    infer_topology!(sys)
+    cff = compile(AmberFF(sys))
+    @test_throws ArgumentError optimize_structure_mini!(cff; force_rms_tol=0)
+    @test_throws ArgumentError optimize_structure_mini!(cff; force_max_tol=-1)
+    @test_throws ArgumentError optimize_structure_mini!(cff; force_rms_tol=1, force_check_interval=0)
+end
