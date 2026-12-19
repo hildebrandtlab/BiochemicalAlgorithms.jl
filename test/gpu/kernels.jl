@@ -99,19 +99,19 @@ end
         @testset "$T, periodic = $periodic, $name, ndrange = $nd" for nd in (N, cld(N, WG) * WG)
             ref = host_forces((n, sq) -> _f_lj_factor(sq, A[n], B[n], S[n], sw), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_lj!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = nd)
+                KGPUExt._k_force_lj!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., 0, N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
 
             ref = host_forces((n, sq) -> _f_hb_factor(sq, A[n], B[n], S[n], sw), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_hb!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., N; ndrange = nd)
+                KGPUExt._k_force_hb!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, A, B, S, sw, box..., 0, N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
 
             ref = host_forces((n, sq) -> _f_es_factor(sq, Q[n], S[n], sw, ddd, pref), rx, ry, rz, I, J, box)
             got = kernel_forces(NATOMS, T) do Fx, Fy, Fz
-                KGPUExt._k_force_es!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, Q, S, sw, ddd, pref, box..., N; ndrange = nd)
+                KGPUExt._k_force_es!(dev, WG)(Fx, Fy, Fz, rx, ry, rz, I, J, Q, S, sw, ddd, pref, box..., 0, N; ndrange = nd)
             end
             @test rel_err(got, ref) < rtol
         end
