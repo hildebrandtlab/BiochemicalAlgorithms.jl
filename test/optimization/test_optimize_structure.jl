@@ -586,7 +586,7 @@ end
         cff = make_cff(T)
         e = compute_energy!(cff)
         logs, sol = Test.collect_test_logs(; min_level=Info) do
-            optimize_structure_mini!(cff; epochs=4, batchsize=20, pair_buffer)
+            optimize_structure_mini!(cff; epochs=4, batchsize=20, pair_buffer, log_displacement=true)
         end
         epochs = [l for l in logs if startswith(l.message, "optimize_structure_mini!: epoch")]
         @test length(epochs) == 4
@@ -600,6 +600,12 @@ end
         end
         pair_buffer === nothing || @test sum(l.kwargs[:early_refreshes] for l in epochs) > 0
         @test compute_energy!(cff) < e
+    end
+
+    # nothing is logged by default
+    for T in [Float32, Float64]
+        cff = make_cff(T)
+        @test_logs min_level=Info optimize_structure_mini!(cff; epochs=2, batchsize=20)
     end
 
     @test_throws ArgumentError optimize_structure_mini!(make_cff(Float64); pair_buffer=-1)

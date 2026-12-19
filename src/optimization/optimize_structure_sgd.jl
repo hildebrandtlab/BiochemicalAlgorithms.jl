@@ -171,7 +171,9 @@ No pair can come into range unnoticed as long as no atom moves further than
 `max_displacement` of `cff` (see [`compile`](@ref)) from where the pair list was built.
 If an atom does, the pairs are selected again early and the epoch continues with its
 remaining steps on the new batches. Small buffers thus make batches cheaper, but can cause
-many early refreshes. The largest displacement per epoch is logged at the `Info` level.
+many early refreshes.
+ - `log_displacement::Bool = false` — log the largest displacement and the number of early
+   refreshes of every epoch at the `Info` level
 
 # Convergence
 By default, the optimization runs for `epochs` epochs. It stops earlier if a force
@@ -183,7 +185,7 @@ satisfy it. If both tolerances are given, both have to be satisfied.
    kJ/(mol Å)
  - `force_check_interval::Int = 1` — check the forces every `force_check_interval` epochs
 """
-function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, force_rms_tol::Union{Nothing,Real}=nothing, force_max_tol::Union{Nothing,Real}=nothing, force_check_interval::Int=1, pair_buffer::Union{Nothing,Real}=nothing, kwargs...) where {T,Acc}
+function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=OptimizationOptimisers.Adam(0.01), epochs::Int=10, batchsize::Int=10, callback=nothing, trace::Bool=false, seed::Int=42, lr_schedule=nothing, lr_schedule_unit::Symbol=:epoch, force_rms_tol::Union{Nothing,Real}=nothing, force_max_tol::Union{Nothing,Real}=nothing, force_check_interval::Int=1, pair_buffer::Union{Nothing,Real}=nothing, log_displacement::Bool=false, kwargs...) where {T,Acc}
     lr_schedule_unit in (:epoch, :iteration) ||
         throw(ArgumentError("lr_schedule_unit must be :epoch or :iteration, got :$lr_schedule_unit"))
     for (name, tol) in (("force_rms_tol", force_rms_tol), ("force_max_tol", force_max_tol))
@@ -241,7 +243,7 @@ function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=Optimizati
         # did we complete an epoch?
         stop = _epoch_minibatch_callback(
             opt_state, l, state, iters_in_epoch, epoch_steps, done_epochs, epochs, batchsize, base_seed;
-            force_rms_tol, force_max_tol, force_check_interval
+            force_rms_tol, force_max_tol, force_check_interval, log_displacement
         )
 
         # Only compute full energy if trace is enabled and user provided a callback
@@ -307,13 +309,14 @@ function _epoch_minibatch_callback(
     base_seed::Base.RefValue{Int};
     force_rms_tol::Union{Nothing,Real}=nothing,
     force_max_tol::Union{Nothing,Real}=nothing,
-    force_check_interval::Int=1
+    force_check_interval::Int=1,
+    log_displacement::Bool=false
 ) where {T,Acc}
     iters_in_epoch[] += 1
 
     if iters_in_epoch[] >= epoch_steps[]
         done_epochs[] += 1
-        @info "optimize_structure_mini!: epoch $(done_epochs[])" max_displacement=p.max_displacement safe_displacement=_safe_displacement(p) early_refreshes=p.early_refreshes
+        log_displacement && @info "optimize_structure_mini!: epoch $(done_epochs[])" max_displacement=p.max_displacement safe_displacement=_safe_displacement(p) early_refreshes=p.early_refreshes
         p.max_displacement = zero(Acc)
         p.early_refreshes = 0
         done_epochs[] >= epochs && return true
