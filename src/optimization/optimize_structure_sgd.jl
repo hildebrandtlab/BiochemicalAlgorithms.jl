@@ -64,40 +64,13 @@ function _cutoff_gap(cff::CompiledForceField{T,Acc}) where {T,Acc}
 end
 
 
-# Move the pairs within `cutoff` to the front of the pair arrays, keeping the order
-# within both groups, and return their number.
-function _partition_pairs!(cff::CompiledForceField{T,Acc}, p::Union{PairLJArrays{Acc},PairESArrays{Acc}}, cutoff::Acc) where {T,Acc}
-    n = length(p.i)
-    isfinite(cutoff) || return n
-
-    r = cff.r
-    sq_cutoff = cutoff^2
-    near = Vector{Bool}(undef, n)
-    @inbounds for k in 1:n
-        near[k] = squared_norm(_disp(r[p.i[k]], r[p.j[k]], cff.box)) <= sq_cutoff
-    end
-    nnear = count(near)
-    nnear == n && return n
-
-    perm = append!(findall(near), findall(!, near))
-    for name in fieldnames(typeof(p))
-        _permute_rows!(getfield(p, name), perm)
-    end
-    nnear
-end
-
-
 # Batches cover the bonded interactions and all listed pairs within the interaction
 # cutoff + `pair_buffer` at the current coordinates `cff.r`. The other pairs stay at
 # the end of the pair arrays, where full evaluations still see them.
 function create_interaction_batches!(cff::CompiledForceField{T,Acc}, batchsize::Integer=10; seed::Int=42, pair_buffer::Real=Inf) where {T,Acc}
 
     # generate a new permutation of the interactions
-    shuffle_interactions!(cff; seed)
-    buffer = Acc(pair_buffer)
-    nljp = _partition_pairs!(cff, cff.lj, cff.vdw_sw.cutoff + buffer)
-    nhb = _partition_pairs!(cff, cff.hb, cff.vdw_sw.cutoff + buffer)
-    nes = _partition_pairs!(cff, cff.es, cff.es_sw.cutoff + buffer)
+    nljp, nhb, nes = _shuffle_interactions!(cff; seed, pair_buffer)
     # device backends keep their own copy of the pair arrays: bring it into the
     # shuffled order, so the batch ranges below index it correctly
     _backend_upload_pairs!(cff)

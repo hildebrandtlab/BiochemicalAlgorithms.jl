@@ -793,8 +793,37 @@ function _permute_torsion_rows!(torsion::TorsionArrays{Acc}, perm::AbstractVecto
     torsion
 end
 
+# Shuffled copy of the pairs `p`, with the pairs within `cutoff` first, and the number of
+# those. The pairs are only copied once: selecting them just decides where their index goes
+# in the permutation. Pairs beyond `cutoff` are not used in batches and not shuffled.
+function _shuffled_pairs(cff::CompiledForceField{T,Acc}, p::P, cutoff::Acc) where {T,Acc,P<:Union{PairLJArrays{Acc},PairESArrays{Acc}}}
+    n = length(p.i)
+    r = cff.r
+    sq_cutoff = cutoff^2
+
+    perm = Vector{Int}(undef, n)
+    nnear = 0
+    nfar = 0
+    @inbounds for k in 1:n
+        near = squared_norm(_disp(r[p.i[k]], r[p.j[k]], cff.box)) <= sq_cutoff
+        perm[ifelse(near, nnear + 1, n - nfar)] = k
+        nnear += near
+        nfar += !near
+    end
+    Random.shuffle!(view(perm, 1:nnear))
+
+    P(ntuple(f -> getfield(p, f)[perm], Val(fieldcount(P)))...), nnear
+end
+
 function shuffle_interactions!(cff::CompiledForceField{T,Acc}; seed::Int=42) where {T,Acc}
     
+    _shuffle_interactions!(cff; seed)
+    cff
+end
+
+# Shuffle all interactions. The pairs within the interaction cutoff + `pair_buffer` come
+# first in the pair arrays; returns their number for vdW, hydrogen bonds and electrostatics.
+function _shuffle_interactions!(cff::CompiledForceField{T,Acc}; seed::Int=42, pair_buffer::Real=Inf) where {T,Acc}
     Random.seed!(seed)
     n = length(cff.stretch.i)
     if n > 0
@@ -827,36 +856,11 @@ function shuffle_interactions!(cff::CompiledForceField{T,Acc}; seed::Int=42) whe
         _permute_torsion_rows!(cff.improper, perm)
     end
 
-    n = length(cff.lj.i)
-    if n > 0
-        perm = randperm(n)
-        _permute_rows!(cff.lj.i, perm)
-        _permute_rows!(cff.lj.j, perm)
-        _permute_rows!(cff.lj.A, perm)
-        _permute_rows!(cff.lj.B, perm)
-        _permute_rows!(cff.lj.scaling, perm)
-    end
-
-    n = length(cff.hb.i)
-    if n > 0
-        perm = randperm(n)
-        _permute_rows!(cff.hb.i, perm)
-        _permute_rows!(cff.hb.j, perm)
-        _permute_rows!(cff.hb.A, perm)
-        _permute_rows!(cff.hb.B, perm)
-        _permute_rows!(cff.hb.scaling, perm)
-    end
-
-    n = length(cff.es.i)
-    if n > 0
-        perm = randperm(n)
-        _permute_rows!(cff.es.i, perm)
-        _permute_rows!(cff.es.j, perm)
-        _permute_rows!(cff.es.q1q2, perm)
-        _permute_rows!(cff.es.scaling, perm)
-    end
-
-    cff
+    buffer = Acc(pair_buffer)
+    cff.lj, nlj = _shuffled_pairs(cff, cff.lj, cff.vdw_sw.cutoff + buffer)
+    cff.hb, nhb = _shuffled_pairs(cff, cff.hb, cff.vdw_sw.cutoff + buffer)
+    cff.es, nes = _shuffled_pairs(cff, cff.es, cff.es_sw.cutoff + buffer)
+    nlj, nhb, nes
 end
 
 function finalize_optimization!(cff::CompiledForceField{T,Acc}, u::AbstractVector) where {T,Acc}
