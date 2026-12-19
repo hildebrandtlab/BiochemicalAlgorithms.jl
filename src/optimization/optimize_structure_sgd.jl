@@ -143,6 +143,11 @@ This function passes all keyword arguments to
 with the following default values:
  - `alg = ()`
 
+If `maxiters` is given and reached before the last epoch ends, the result holds the final
+coordinates. Optimisers.jl solvers would by default return those with the lowest batch loss
+instead (`save_best = true`), which is not supported here: batch losses are partial sums
+over different interactions and cannot be compared.
+
 # Learning rate scheduling
  - `lr_schedule = nothing` — callable `t -> η` returning the learning rate for step `t`
    (1-based), e.g. any schedule from ParameterSchedulers.jl such as `Exp(0.01, 0.9)`.
@@ -188,6 +193,11 @@ function optimize_structure_mini!(cff::CompiledForceField{T,Acc}; alg=Optimizati
         throw(ArgumentError("force_check_interval must be positive, got $force_check_interval"))
     pair_buffer === nothing || pair_buffer >= 0 ||
         throw(ArgumentError("pair_buffer must not be negative, got $pair_buffer"))
+    if alg isa OptimizationOptimisers.Optimisers.AbstractRule
+        get(kwargs, :save_best, false) && throw(ArgumentError(
+            "save_best=true is not supported: batch losses of different batches are not comparable"))
+        kwargs = (; kwargs..., save_best=false)
+    end
     buffer = pair_buffer === nothing ? _cutoff_gap(cff) / 2 : Acc(pair_buffer)
 
     r0 = collect(Float64, Iterators.flatten(atoms(cff.ff.system).r))
@@ -260,9 +270,7 @@ end
 
 
 # Upper bound on the number of solver steps in `epochs` epochs. The number of batches
-# changes between epochs, and the callback ends the optimization. It must do so before
-# `maxiters` is reached: Optimisers.jl solvers would then return the coordinates with the
-# lowest batch loss, and batch losses of different batches are not comparable.
+# changes between epochs, so the callback counts the epochs and ends the optimization.
 function _max_steps(cff::CompiledForceField, epochs::Int, batchsize::Int)
     nbonded = length(cff.stretch.i) + length(cff.bend.i) + length(cff.proper.i) + length(cff.improper.i)
     npairs = cff.natoms * (cff.natoms - 1)   # vdW or hydrogen bond, and electrostatics

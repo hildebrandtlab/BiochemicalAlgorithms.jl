@@ -604,3 +604,30 @@ end
 
     @test_throws ArgumentError optimize_structure_mini!(make_cff(Float64); pair_buffer=-1)
 end
+
+@testitem "optimize_structure_mini! maxiters" begin
+    for T in [Float32, Float64]
+        function run(; kwargs...)
+            sys = load_pdb(ball_data_path("../test/data/AlaAla.pdb"), T)
+            infer_topology!(sys, FragmentDB{T}())
+            losses = Float64[]
+            sol = optimize_structure_mini!(compile(AmberFF(sys)); epochs=1, batchsize=50,
+                callback=(_, l) -> push!(losses, l), kwargs...)
+            @test T.(sol.u) == collect(Iterators.flatten(atoms(sys).r))
+            sol, losses
+        end
+
+        # the last step of an epoch evaluates its batch without another update, so one
+        # step less leads to the same coordinates
+        sol_ref, losses_ref = run()
+        n = sol_ref.stats.iterations
+        sol, losses = run(; maxiters=n - 1)
+        @test sol.stats.iterations == n - 1
+        @test losses == losses_ref[1:n-1]
+        # the lowest batch loss belongs to an earlier step
+        @test argmin(losses) < n - 1
+        @test sol.u == sol_ref.u
+
+        @test_throws ArgumentError run(; save_best=true)
+    end
+end
